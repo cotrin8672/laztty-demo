@@ -16,6 +16,8 @@
   let data = null;
   let receivedAt = 0;
   window.orzma.on("data", (payload) => { data = payload; receivedAt = performance.now(); });
+  // Samples sent before this page loaded were dropped; ask for the latest one.
+  window.orzma.emit("ready", null);
 
   function rgba(hex, alpha) {
     const n = parseInt(hex.slice(1), 16);

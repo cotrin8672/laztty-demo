@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader, Write},
+    sync::{Arc, Mutex},
     thread,
 };
 use uds_windows::UnixStream;
@@ -19,8 +20,22 @@ struct View {
     placed: Rect,
 }
 
-pub struct Graphs {
+/// The socket and the latest payload per page, shared with the reader thread that answers `ready`.
+struct Shared {
     socket: UnixStream,
+    latest: Vec<Value>,
+}
+
+impl Shared {
+    fn send(&mut self, message: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&message)?;
+        bytes.push(b'\n');
+        self.socket.write_all(&bytes).context("write to ORZMA_SOCK")
+    }
+}
+
+pub struct Graphs {
+    shared: Arc<Mutex<Shared>>,
     views: Vec<View>,
 }
 
@@ -32,13 +47,14 @@ impl Graphs {
         let token = env::var("ORZMA_TOKEN").context("ORZMA_TOKEN is not set")?;
         let socket = UnixStream::connect(path).context("connect to ORZMA_SOCK")?;
         let mut reader = BufReader::new(socket.try_clone()?);
-        let mut graphs = Self {
+        let mut shared = Shared {
             socket,
-            views: Vec::new(),
+            latest: vec![Value::Null; count],
         };
-        graphs.send(json!({ "op": "hello", "token": token }))?;
+        shared.send(json!({ "op": "hello", "token": token }))?;
+        let mut views = Vec::new();
         for _ in 0..count {
-            graphs.send(
+            shared.send(
                 json!({ "op": "register", "kind": "inline", "interactive": false, "html": HTML }),
             )?;
             let mut line = String::new();
@@ -51,7 +67,7 @@ impl Graphs {
                 "register a graph page: {}",
                 reply["error"]
             );
-            graphs.views.push(View {
+            views.push(View {
                 handle: reply["handle"]
                     .as_str()
                     .context("missing handle")?
@@ -63,24 +79,46 @@ impl Graphs {
                 placed: Rect::default(),
             });
         }
-        // Keep reading compositing notices so the host never stalls on a full socket.
-        thread::spawn(move || for _ in reader.lines() {});
-        Ok(graphs)
+        let shared = Arc::new(Mutex::new(shared));
+        let handles: Vec<String> = views.iter().map(|v| v.handle.clone()).collect();
+        let replier = Arc::clone(&shared);
+        // Also keeps draining compositing notices so the host never stalls on a full socket.
+        thread::spawn(move || {
+            for line in reader.lines() {
+                let Ok(message) =
+                    line.map(|l| serde_json::from_str::<Value>(&l).unwrap_or_default())
+                else {
+                    return;
+                };
+                if message["op"] != "event" || message["event"] != "ready" {
+                    continue;
+                }
+                let Some(i) = handles.iter().position(|h| message["handle"] == h.as_str()) else {
+                    continue;
+                };
+                let mut shared = replier.lock().unwrap();
+                let payload = shared.latest[i].clone();
+                if !payload.is_null() {
+                    let _ = shared.send(json!({ "op": "emit", "handle": handles[i], "event": "data", "payload": payload }));
+                }
+            }
+        });
+        Ok(Self { shared, views })
     }
 
     /// Mounts each page over its plot rectangle; unchanged rectangles are not resent.
     pub fn place(&mut self, plots: &[Rect]) -> Result<()> {
-        for (i, &rect) in plots.iter().enumerate() {
-            if self.views[i].placed == rect {
+        let mut shared = self.shared.lock().unwrap();
+        for (view, &rect) in self.views.iter_mut().zip(plots) {
+            if view.placed == rect {
                 continue;
             }
-            self.views[i].placed = rect;
-            let instance = self.views[i].instance.clone();
+            view.placed = rect;
             if rect.is_empty() {
-                self.send(json!({ "op": "unmount", "instance": instance }))?;
+                shared.send(json!({ "op": "unmount", "instance": view.instance }))?;
             } else {
-                self.send(json!({
-                    "op": "mount", "instance": instance,
+                shared.send(json!({
+                    "op": "mount", "instance": view.instance,
                     "row": rect.y, "col": rect.x,
                     "rows": rect.height.min(200), "cols": rect.width.min(400),
                 }))?;
@@ -90,18 +128,13 @@ impl Graphs {
     }
 
     pub fn emit(&mut self, payloads: Vec<Value>) -> Result<()> {
-        for (i, payload) in payloads.into_iter().enumerate() {
-            let handle = self.views[i].handle.clone();
-            self.send(
-                json!({ "op": "emit", "handle": handle, "event": "data", "payload": payload }),
+        let mut shared = self.shared.lock().unwrap();
+        for (view, payload) in self.views.iter().zip(&payloads) {
+            shared.send(
+                json!({ "op": "emit", "handle": view.handle, "event": "data", "payload": payload }),
             )?;
         }
+        shared.latest = payloads;
         Ok(())
-    }
-
-    fn send(&mut self, message: Value) -> Result<()> {
-        let mut bytes = serde_json::to_vec(&message)?;
-        bytes.push(b'\n');
-        self.socket.write_all(&bytes).context("write to ORZMA_SOCK")
     }
 }

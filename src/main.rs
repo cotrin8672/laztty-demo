@@ -77,15 +77,20 @@ struct App {
 
 impl App {
     fn new() -> Result<Self> {
-        Ok(Self {
-            sys: System::new_all()?,
+        let mut app = Self {
+            // new_all also reads every process's command line and environment (~0.75 s on Windows).
+            sys: System::new()?,
             networks: Networks::new_with_refreshed_list()?,
             disks: Disks::new_with_refreshed_list()?,
             components: Components::new_with_refreshed_list()?,
             history: VecDeque::new(),
             last: Instant::now(),
             secs: 1.0,
-        })
+        };
+        // CPU usage and rates are deltas, so the first reading is only a baseline.
+        app.refresh();
+        app.history.clear();
+        Ok(app)
     }
 
     fn refresh(&mut self) {
@@ -531,7 +536,7 @@ fn main() -> Result<()> {
     };
     let mut terminal = ratatui::init();
     let result = (|| -> Result<()> {
-        let mut next = Instant::now();
+        let mut next = Instant::now() + sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
         loop {
             let ticked = Instant::now() >= next;
             if ticked {
