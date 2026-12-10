@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+  // The TUI draws axes, labels and legends in terminal cells; this page only draws the plot.
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  let data = null;
+  let receivedAt = 0;
+  window.orzma.on("data", (payload) => { data = payload; receivedAt = performance.now(); });
+
+  function rgba(hex, alpha) {
+    const n = parseInt(hex.slice(1), 16);
+    return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
+  function plot(series, progress, w, h) {
+    const n = series.values.length;
+    if (n < 2) return;
+    // New samples enter from just beyond the right edge and slide in until the next tick.
+    const x = (i) => (w * (data.span + i - (n - 1) + (1 - progress))) / data.span;
+    const y = (v) => 1 + (h - 2) * (1 - Math.min(Math.max(v / data.max, 0), 1));
+    const pts = series.values.map((v, i) => [x(i), y(v)]);
+    const path = new Path2D();
+    path.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < n - 1; i++) {
+      const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+      path.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+    }
+    path.lineTo(pts[n - 1][0], pts[n - 1][1]);
+
+    if (series.fill) {
+      const area = new Path2D(path);
+      area.lineTo(pts[n - 1][0], h);
+      area.lineTo(pts[0][0], h);
+      area.closePath();
+      const gradient = ctx.createLinearGradient(0, 0, 0, h);
+      gradient.addColorStop(0, rgba(series.color, 0.35));
+      gradient.addColorStop(1, rgba(series.color, 0));
+      ctx.fillStyle = gradient;
+      ctx.fill(area);
+    }
+    ctx.strokeStyle = series.color;
+    ctx.lineWidth = series.fill ? 2 : 1;
+    ctx.shadowColor = series.color;
+    ctx.shadowBlur = series.fill ? 8 : 3;
+    ctx.stroke(path);
+    ctx.shadowBlur = 0;
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+    ctx.lineWidth = 1;
+    for (const f of [0.25, 0.5, 0.75]) {
+      const gy = Math.round(h * f) + 0.5;
+      ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+    }
+    if (!data) return;
+    const progress = Math.min((now - receivedAt) / data.interval_ms, 1);
+    for (const series of data.series) plot(series, progress, w, h);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
